@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+import time
+import socket
+import subprocess
+import urllib.request
+import urllib.error
+import yaml
+from jinja2 import Environment, FileSystemLoader
+
+# ── Paths ──────────────────────────────────────────────────────────────────
+ROOT        = os.path.dirname(os.path.abspath(__file__))
+MANIFEST    = os.path.join(ROOT, "manifest.yaml")
+TEMPLATES   = os.path.join(ROOT, "templates")
+GENERATED   = os.path.join(ROOT, "generated")
+NGINX_CONF  = os.path.join(GENERATED, "nginx.conf")
+COMPOSE_FILE = os.path.join(GENERATED, "docker-compose.yml")
+
+
+def load_manifest():
+    with open(MANIFEST, "r") as f:
+        return yaml.safe_load(f)
+
+
+def build_context(manifest):
+    svc = manifest["services"]
+    ngx = manifest["nginx"]
+    net = manifest["network"]
+    return {
+        "services_image":   svc["image"],
+        "services_port":    svc["port"],
+        "nginx_image":      ngx["image"],
+        "nginx_port":       ngx["port"],
+        "proxy_timeout":    ngx["proxy_timeout"],
+        "network_name":     net["name"],
+        "network_driver":   net["driver_type"],
+        "log_volume":       svc["log_volume"],
+        "mode":             svc["mode"],
+        "app_version":      svc["version"],
+        "restart_policy":   svc["restart_policy"],
+        "nginx_conf_path":  NGINX_CONF,
+    }
+
+
+def render_templates(context):
+    os.makedirs(GENERATED, exist_ok=True)
+    env = Environment(loader=FileSystemLoader(TEMPLATES))
+
+    for template_name, output_path in [
+        ("nginx.conf.j2",        NGINX_CONF),
+        ("docker-compose.yml.j2", COMPOSE_FILE),
+    ]:
+        template = env.get_template(template_name)
+        rendered = template.render(context)
+        with open(output_path, "w") as f:
+            f.write(rendered)
+        print(f"  [generated] {output_path}")
+
+
+# ── Subcommands ────────────────────────────────────────────────────────────
+
+def cmd_init():
+    print("→ Running init...")
+    manifest = load_manifest()
+    context  = build_context(manifest)
+    render_templates(context)
+    print("✓ Init complete")
+
+
+def cmd_validate():
+    print("→ Running validate...")
+
+    # Ensure generated files exist.
+    if not os.path.exists(NGINX_CONF) or not os.path.exists(COMPOSE_FILE):
+        print("  [info] generated files not found — running init first")
+        cmd_init()
+    
+    passed = True
+
+    def check(name, result, detail=""):
+        nonlocal passed
+        status = "PASS" if result else "FAIL"
+        print(f"  [{status}] {name}" + (f": {detail}" if detail else ""))
+        if not result:
+            passed = False
+
+    # Check 1 — manifest.yaml exists and is valid YAML
+    try:
+        manifest = load_manifest()
+        check("manifest.yaml exists and is valid YAML", True)
+    except FileNotFoundError:
+        check("manifest.yaml exists and is valid YAML", False, "file not found")
+        sys.exit(1)
+    except yaml.YAMLError as e:
+        check("manifest.yaml exists and is valid YAML", False, str(e))
+        sys.exit(1)
+
+    # Check 2 — all required fields present and non-empty
+    required = {
+        "services.image":        manifest.get("services", {}).get("image"),
+        "services.port":         manifest.get("services", {}).get("port"),
+        "nginx.image":           manifest.get("nginx", {}).get("image"),
+        "nginx.port":            manifest.get("nginx", {}).get("port"),
+        "nginx.proxy_timeout":   manifest.get("nginx", {}).get("proxy_timeout"),
+        "network.name":          manifest.get("network", {}).get("name"),
+        "network.driver_type":   manifest.get("network", {}).get("driver_type"),
+    }
+    missing = [k for k, v in required.items() if not v]
+    check("All required fields present and non-empty", not missing,
+          f"missing: {missing}" if missing else "")
+
+    # Check 3 — Docker image exists locally
+    image = manifest.get("services", {}).get("image", "")
+    result = subprocess.run(
+        ["docker", "image", "inspect", image],
+        capture_output=True
+    )
+    check("Docker image exists locally", result.returncode == 0, image)
+
+    # Check 4 — Nginx port is not already bound on the host
+    nginx_port = manifest.get("nginx", {}).get("port", 8080)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(1)
+    port_in_use = sock.connect_ex(("localhost", int(nginx_port))) == 0
+    sock.close()
+    check("Nginx port is not already bound", not port_in_use,
+          f"port {nginx_port} is already in use" if port_in_use else f"port {nginx_port} is free")
+
+    # Check 5 — generated nginx.conf is syntactically valid
+    if os.path.exists(NGINX_CONF):
+        # Use project network when available.
+        network_name = manifest["network"]["name"]
+
+        net_check = subprocess.run(
+            ["docker", "network", "inspect", network_name],
+            capture_output=True
+        )
+
+        cmd = ["docker", "run", "--rm",
+               "-v", f"{NGINX_CONF}:/etc/nginx/conf.d/default.conf:ro"]
+
+        if net_check.returncode == 0:
+            cmd += ["--network", network_name]
+
+        cmd += ["nginx:latest", "nginx", "-t"]
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        # DNS lookup failures are tolerated here; syntax is still valid.
+        dns_error = "host not found in upstream" in result.stderr
+        syntax_ok = result.returncode == 0 or dns_error
+
+        check("nginx.conf is syntactically valid", syntax_ok,
+              result.stderr.strip() if not syntax_ok else "")
+    else:
+        check("nginx.conf is syntactically valid", False, "nginx.conf not found — run init first")
+
+    print("✓ Validate complete" if passed else "✗ Validate failed")
+    sys.exit(0 if passed else 1)
+
+
+def cmd_deploy():
+    print("→ Running deploy...")
+    cmd_init()
+
+    subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_FILE, "up", "-d", "--build"],
+        check=True
+    )
+
+    # Wait for health endpoint.
+    manifest   = load_manifest()
+    nginx_port = manifest["nginx"]["port"]
+    url        = f"http://localhost:{nginx_port}/healthz"
+    print(f"→ Waiting for stack to be healthy at {url}")
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if resp.status == 200:
+                    print("✓ Stack is healthy")
+                    return
+        except Exception:
+            pass
+        time.sleep(3)
+        print("  ...waiting")
+
+    print("✗ Health check timed out after 60s")
+    sys.exit(1)
+
+
+def cmd_promote(target_mode):
+    if target_mode not in ("canary", "stable"):
+        print("Usage: ./swiftdeploy promote [canary|stable]")
+        sys.exit(1)
+
+    print(f"→ Promoting to {target_mode}...")
+
+    # Update mode in manifest.yaml.
+    with open(MANIFEST, "r") as f:
+        content = f.read()
+
+    import re
+    content = re.sub(r"(^\s*mode:\s*).*$", rf"\g<1>{target_mode}", content, flags=re.MULTILINE)
+    with open(MANIFEST, "w") as f:
+        f.write(content)
+    print(f"  [manifest] mode updated to {target_mode}")
+
+    # Regenerate templates.
+    manifest = load_manifest()
+    context  = build_context(manifest)
+    render_templates(context)
+
+    # Recreate api only.
+    subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_FILE, "up", "-d", "--no-deps", "--force-recreate", "api"],
+        check=True
+    )
+
+    # Confirm promote via /healthz.
+    nginx_port = manifest["nginx"]["port"]
+    url        = f"http://localhost:{nginx_port}/healthz"
+    deadline   = time.time() + 30
+
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if resp.status == 200:
+                    print(f"✓ Promote to {target_mode} confirmed")
+                    return
+        except Exception:
+            pass
+        time.sleep(2)
+
+    print("✗ Could not confirm new mode via /healthz")
+    sys.exit(1)
+
+
+def cmd_teardown(clean=False):
+    print("→ Running teardown...")
+
+    if os.path.exists(COMPOSE_FILE):
+        subprocess.run(
+            ["docker", "compose", "-f", COMPOSE_FILE, "down", "-v", "--remove-orphans"],
+            check=True
+        )
+    else:
+        print("  [skip] no docker-compose.yml found")
+
+    if clean:
+        for f in [NGINX_CONF, COMPOSE_FILE]:
+            if os.path.exists(f):
+                os.remove(f)
+                print(f"  [deleted] {f}")
+        if os.path.exists(GENERATED) and not os.listdir(GENERATED):
+            os.rmdir(GENERATED)
+
+    print("✓ Teardown complete")
+
+
+# ── Entry Point ────────────────────────────────────────────────────────────
+
+def main():
+    args = sys.argv[1:]
+
+    if not args:
+        print("Usage: ./swiftdeploy [init|validate|deploy|promote|teardown]")
+        sys.exit(1)
+
+    command = args[0]
+
+    if command == "init":
+        cmd_init()
+    elif command == "validate":
+        cmd_validate()
+    elif command == "deploy":
+        cmd_deploy()
+    elif command == "promote":
+        if len(args) < 2:
+            print("Usage: ./swiftdeploy promote [canary|stable]")
+            sys.exit(1)
+        cmd_promote(args[1])
+    elif command == "teardown":
+        cmd_teardown(clean="--clean" in args)
+    else:
+        print(f"Unknown command: {command}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

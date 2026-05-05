@@ -1,0 +1,21 @@
+# manifest.yaml — Single source of truth for the entire deployment
+# Every generated file is derived from this. Do not delete or rename this file.
+
+services:
+  name: api
+  image: swift-deploy-1-node:latest
+  port: 3000
+  mode: canary
+  version: "1.0.0"       # Injected as APP_VERSION into the container
+  restart_policy: unless-stopped
+  log_volume: app-logs   # Named volume for log persistence
+
+nginx:
+  name: nginx
+  image: nginx:latest
+  port: 8080
+  proxy_timeout: 30      # Seconds — used for proxy timeouts in nginx.conf
+
+network:
+  name: swiftdeploy-net
+  driver_type: bridge

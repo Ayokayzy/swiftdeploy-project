@@ -1,0 +1,29 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local env files
+.env
+.env.*
+
+# IDE / editor
+.idea/
+.vscode/
+
+# Generated files (swiftdeploy regenerates these)
+generated/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
